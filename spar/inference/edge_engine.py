@@ -164,6 +164,7 @@ class OpenAIVLLMActionClient:
         timeout_s: float = 120.0,
         episode_id: str | None = None,
         api_key: str = "unused",
+        record_invalid_turns: bool = True,
     ) -> None:
         base = base_url.rstrip("/")
         self.endpoint = base + ("/chat/completions" if base.endswith("/v1") else "/v1/chat/completions")
@@ -180,9 +181,11 @@ class OpenAIVLLMActionClient:
         self.timeout_s = float(timeout_s)
         self.episode_id = episode_id or f"ep_{time.time_ns()}"
         self.api_key = api_key
+        self.record_invalid_turns = record_invalid_turns
         self.det_prefix = build_bpe_safe_json_header(schema) if self.prefill_json_header else ""
 
         self.system_prompt = format_robot_system_prompt(environment_prompt, instruction)
+        self.last_response_text: str | None = None
         self._turns: list[dict[str, Any]] = []
         self._active_visual_turns: set[int] = set()
 
@@ -232,6 +235,7 @@ class OpenAIVLLMActionClient:
         reminder: str = DEFAULT_TURN_REMINDER,
     ) -> tuple[dict[str, dict[str, float]], str, dict[str, Any]]:
         """Send observation + frames to vLLM and return ``(action, raw_text, stats)``."""
+        self.last_response_text = None
         t0 = time.perf_counter()
         disp = round_display_state(state)
         compact_text = json.dumps(disp) + "\n\n" + reminder
@@ -278,6 +282,7 @@ class OpenAIVLLMActionClient:
         msg = body["choices"][0]["message"]
         gen_text = msg.get("content") or ""
         full_text = (self.det_prefix + gen_text) if self.prefill_json_header else gen_text
+        self.last_response_text = full_text
         wall_ms = (time.perf_counter() - t0) * 1000.0
 
         usage = body.get("usage") or {}
@@ -289,17 +294,19 @@ class OpenAIVLLMActionClient:
             "completion_tokens": int(usage.get("completion_tokens") or 0),
             "prefill_used": self.prefill_json_header,
         }
+        if reasoning := (msg.get("reasoning") or msg.get("reasoning_content")):
+            stats["reasoning"] = reasoning
 
-        cur_idx = self.turn_idx
-        self._turns.append(
-            {
-                "user_full": content,
-                "user_compact": compact_text,
-                "assistant": full_text,
-            }
-        )
-        self._active_visual_turns.add(cur_idx)
-        action = parse_and_validate_action(full_text, self.schema)
+        action = None
+        try:
+            action = parse_and_validate_action(full_text, self.schema)
+        finally:
+            # Evaluators can inspect a failed turn. A live session can retry it instead.
+            if action is not None or self.record_invalid_turns:
+                self._active_visual_turns.add(self.turn_idx)
+                self._turns.append(
+                    {"user_full": content, "user_compact": compact_text, "assistant": full_text}
+                )
         return action, full_text, stats
 
 

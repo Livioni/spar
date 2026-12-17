@@ -20,8 +20,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections import defaultdict
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -96,7 +98,11 @@ class LiberoMotionController:
         self.stall_step_n = self.slow_stall_step_n = 0
         self.is_stopping = False
 
-    def move(self, budget: int) -> tuple[dict[str, np.ndarray], list[list[float]], list[float], bool, str]:
+    def move(
+        self,
+        budget: int,
+        on_step: Callable[[dict[str, np.ndarray], np.ndarray, float, bool], None] | None = None,
+    ) -> tuple[dict[str, np.ndarray], list[list[float]], list[float], bool, str]:
         actions: list[list[float]] = []
         rewards: list[float] = []
         for _ in range(min(self.MAX_ACTION_STEP_N, budget)):
@@ -104,6 +110,8 @@ class LiberoMotionController:
             self.observation, reward, done, _ = self.scene.step(native_action)
             actions.append(native_action.tolist())
             rewards.append(float(reward))
+            if on_step is not None:
+                on_step(self.observation, native_action, reward, done)
             if done:
                 return self.observation, actions, rewards, True, "done"
             outcome = self._step_outcome()
@@ -292,7 +300,7 @@ MAX_STEP_N_BY_SUITE: dict[str, int] = {
     "libero_spatial": 220,
     "libero_object": 280,
     "libero_goal": 300,
-    "libero_10": 520,
+    "libero_10": 600,
     "libero_90": 400,
 }
 
@@ -300,6 +308,67 @@ MAX_STEP_N_BY_SUITE: dict[str, int] = {
 # ---------------------------------------------------------------------------
 # 2. Local / Subprocess Simulator Engine
 # ---------------------------------------------------------------------------
+class EpisodeRecorder:
+    """Record synchronized agentview (left) and wrist (right) video alongside the control steps."""
+
+    CAMERAS = ("agentview", "robot0_eye_in_hand")
+    VIEW_SIZE = 256
+
+    def __init__(self, directory: Path, scene: Any) -> None:
+        from robosuite import macros
+        from robosuite.utils.mjcf_utils import IMAGE_CONVENTION_MAPPING
+
+        self.scene = scene
+        # The policy simulator suppresses camera observations between decisions.
+        self.render = scene.sim.render
+        self.convention = IMAGE_CONVENTION_MAPPING[macros.IMAGE_CONVENTION]
+        self.frame = 0
+        self.turn: int | None = None
+        video_size = f"{len(self.CAMERAS) * self.VIEW_SIZE}x{self.VIEW_SIZE}"
+        self.encoder = subprocess.Popen(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", video_size,
+             "-framerate", str(scene.env.control_freq), "-i", "pipe:0", "-an",
+             "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-crf", "21",
+             "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(directory / "rollout.mp4")],
+            stdin=subprocess.PIPE,
+        )
+        self.log = (directory / "steps.jsonl").open("w", buffering=1, encoding="utf-8")
+
+    def record(
+        self,
+        observation: dict[str, np.ndarray],
+        action: np.ndarray | None = None,
+        reward: float | None = None,
+        done: bool = False,
+    ) -> None:
+        views = []
+        for camera in self.CAMERAS:
+            rgb = self.render(camera_name=camera, width=self.VIEW_SIZE, height=self.VIEW_SIZE)
+            views.append(rgb[::self.convention][::-1, ::-1])
+        frame = np.concatenate(views, axis=1)
+        assert self.encoder.stdin is not None
+        self.encoder.stdin.write(frame.tobytes())
+        row = {
+            "frame": self.frame, "turn": self.turn,
+            "phase": "policy" if self.turn is not None else ("reset" if action is None else "settle"),
+            "state": LiberoMotionController.state(self.scene, observation),
+            "native_action": None if action is None else action.tolist(),
+            "reward": None if reward is None else float(reward), "env_done": bool(done),
+        }
+        self.log.write(json.dumps(row) + "\n")
+        self.frame += 1
+
+    def close(self) -> None:
+        try:
+            assert self.encoder.stdin is not None
+            self.encoder.stdin.close()
+        finally:
+            self.log.close()
+            if self.encoder.wait() != 0:
+                raise RuntimeError("ffmpeg failed to finish the LIBERO episode video")
+
+
 class LocalLiberoSim:
     """In-process MuJoCo + LIBERO simulator wrapper."""
 
@@ -338,6 +407,7 @@ class LocalLiberoSim:
         self.observation: dict[str, Any] | None = None
         self.max_step_n = 300
         self.executed_total = 0
+        self.recorder: EpisodeRecorder | None = None
         self._render_cache: dict[tuple, Any] = {}
 
     def _noop_render(
@@ -384,7 +454,8 @@ class LocalLiberoSim:
             bm = self.benchmarks[suite] = self._get_benchmark_dict()[suite]()
         return int(bm.get_num_tasks())
 
-    def open_episode(self, suite: str, task_id: int, trial_id: int) -> dict[str, Any]:
+    def open_episode(self, suite: str, task_id: int, trial_id: int, record_dir: str = "") -> dict[str, Any]:
+        self.finish_recording()
         if self.scene is not None:
             self.scene.close()
             self.scene = None
@@ -404,11 +475,18 @@ class LocalLiberoSim:
         )
         self.scene.seed(7)
         self.scene.reset()
-        self.scene.set_init_state(init_state)
+        initial_obs = self.scene.set_init_state(init_state)
+        if record_dir:
+            self.recorder = EpisodeRecorder(Path(record_dir), self.scene)
+            self.recorder.record(initial_obs)
         with self._no_render(self.scene):
             for _ in range(9):
-                self.scene.step(self.STAB_ACTION)
-        self.observation, _, _, _ = self.scene.step(self.STAB_ACTION)
+                obs, reward, done, _ = self.scene.step(self.STAB_ACTION)
+                if self.recorder:
+                    self.recorder.record(obs, self.STAB_ACTION, reward, done)
+        self.observation, reward, done, _ = self.scene.step(self.STAB_ACTION)
+        if self.recorder:
+            self.recorder.record(self.observation, self.STAB_ACTION, reward, done)
         self.max_step_n = MAX_STEP_N_BY_SUITE.get(suite, 300)
         self.executed_total = 0
 
@@ -438,10 +516,12 @@ class LocalLiberoSim:
                 "executed": 0,
                 "outcome": "budget",
             }
+        if self.recorder:
+            self.recorder.turn = 0 if self.recorder.turn is None else self.recorder.turn + 1
         with self._no_render(self.scene):
             self.observation, actions, rewards, done, outcome = LiberoMotionController(
                 self.scene, self.observation, action
-            ).move(rem_budget)
+            ).move(rem_budget, self.recorder.record if self.recorder else None)
         self.executed_total += len(actions)
         if self.executed_total >= self.max_step_n:
             done = True
@@ -451,11 +531,12 @@ class LocalLiberoSim:
             if len(actions) > 0:
                 self.observation = self.scene.env._get_observations(force_update=True)
             frames = self._extract_frames(self.observation)
-        else:
+        final_state = LiberoMotionController.state(self.scene, self.observation) if self.recorder or not done else None
+        if done:
             self.scene.close()
             self.scene = None
         return {
-            "state": LiberoMotionController.state(self.scene, self.observation) if self.scene is not None else None,
+            "state": final_state,
             "frames": frames,
             "done": bool(done),
             "success": bool(success),
@@ -463,7 +544,13 @@ class LocalLiberoSim:
             "outcome": outcome,
         }
 
+    def finish_recording(self) -> None:
+        if self.recorder:
+            recorder, self.recorder = self.recorder, None
+            recorder.close()
+
     def close(self) -> None:
+        self.finish_recording()
         if self.scene is not None:
             self.scene.close()
             self.scene = None
@@ -519,12 +606,16 @@ def run_sim_worker(libero_repo: str, shm_dir: Path, camera_size: int) -> None:
             proto_out.write(json.dumps({"num_tasks": sim.num_tasks(req["suite"])}) + "\n")
             proto_out.flush()
         elif cmd == "open":
-            resp = sim.open_episode(req["suite"], int(req["task_id"]), int(req["trial_id"]))
+            resp = sim.open_episode(req["suite"], int(req["task_id"]), int(req["trial_id"]), req.get("record_dir", ""))
             proto_out.write(json.dumps(serialize(resp)) + "\n")
             proto_out.flush()
         elif cmd == "step":
             resp = sim.step(req["action"])
             proto_out.write(json.dumps(serialize(resp)) + "\n")
+            proto_out.flush()
+        elif cmd == "finish_recording":
+            sim.finish_recording()
+            proto_out.write("{}\n")
             proto_out.flush()
 
 
@@ -574,13 +665,16 @@ class SubprocessLiberoSim:
     def num_tasks(self, suite: str) -> int:
         return int(self._call({"cmd": "num_tasks", "suite": suite})["num_tasks"])
 
-    def open_episode(self, suite: str, task_id: int, trial_id: int) -> dict[str, Any]:
-        resp = self._call({"cmd": "open", "suite": suite, "task_id": task_id, "trial_id": trial_id})
+    def open_episode(self, suite: str, task_id: int, trial_id: int, record_dir: str = "") -> dict[str, Any]:
+        resp = self._call({"cmd": "open", "suite": suite, "task_id": task_id, "trial_id": trial_id, "record_dir": record_dir})
         return self._hydrate(resp)
 
     def step(self, action: dict[str, dict[str, float]]) -> dict[str, Any]:
         resp = self._call({"cmd": "step", "action": action})
         return self._hydrate(resp)
+
+    def finish_recording(self) -> None:
+        self._call({"cmd": "finish_recording"})
 
     @staticmethod
     def _hydrate(resp: dict[str, Any]) -> dict[str, Any]:
@@ -604,8 +698,138 @@ class SubprocessLiberoSim:
 # ---------------------------------------------------------------------------
 # 3. Closed-Loop Evaluator
 # ---------------------------------------------------------------------------
+def _evaluate_episode(args, sim, inproc_engine, compaction, ep, directory: Path | None):
+    from spar.inference.edge_engine import (
+        OpenAIVLLMActionClient,
+        format_robot_system_prompt,
+    )
+
+    obs = sim.open_episode(ep["suite"], ep["task_id"], ep["trial_id"], str(directory) if directory else "")
+    instruction = obs["instruction"]
+    ep_tag = f"{ep['suite']}_t{ep['task_id']}_tr{ep['trial_id']}_{uuid.uuid4().hex}"
+
+    if args.backend == "http":
+        client = OpenAIVLLMActionClient(
+            base_url=args.base_url,
+            model_name=args.served_name,
+            environment_prompt=LIBERO_ENV_PROMPT,
+            instruction=obs["instruction"],
+            schema=LiberoMotionController.SCHEMA,
+            temperature=args.temperature,
+            max_tokens=160 if args.mode == "fast" else 512,
+            enable_thinking=(args.mode == "think"),
+            prefill_json_header=(args.mode == "fast" and args.prefill_json_header),
+            uuid_image_cache=args.uuid_image_cache,
+            compaction=compaction,
+            episode_id=ep_tag,
+        )
+    else:
+        assert inproc_engine is not None
+        sys_prompt = format_robot_system_prompt(LIBERO_ENV_PROMPT, obs["instruction"])
+        inproc_engine.reset_episode(sys_prompt, schema=LiberoMotionController.SCHEMA, episode_id=ep_tag)
+
+    turn_latencies: list[float] = []
+    parse_ok_count = 0
+    total_exec = 0
+    success = False
+    done = False
+    end_reason = "max_turns"
+
+    log_context = (directory / "turns.jsonl").open("w", encoding="utf-8", buffering=1) if directory else nullcontext()
+    with log_context as turn_log:
+        for ti in range(args.max_turns):
+            before = obs["state"]
+            raw = None
+            stats = {}
+            try:
+                if args.backend == "http":
+                    action, raw, stats = client.step(obs["state"], obs["frames"])
+                    turn_latencies.append(float(stats["latency_ms"]))
+                else:
+                    assert inproc_engine is not None
+                    action, wall_ms = inproc_engine.infer_action(
+                        obs["state"], obs["frames"], temperature=args.temperature
+                    )
+                    stats = {"latency_ms": float(wall_ms)}
+                    turn_latencies.append(float(wall_ms))
+                parse_ok_count += 1
+            except Exception as exc:
+                # A failed transport or simulator must be retried, never scored as a failed policy.
+                if turn_log and args.backend == "http":
+                    if client.last_response_text is None or not isinstance(exc, ValueError):
+                        raise
+                    raw = client.last_response_text
+                if turn_log:
+                    turn_log.write(json.dumps({"turn": ti, "state": before, "raw_output": raw,
+                                               "error": str(exc), "executed": 0}) + "\n")
+                end_reason = f"parse_or_infer_error:{type(exc).__name__}"
+                print(f"[LIBERO] {ep_tag} turn {ti}: {exc}", flush=True)
+                break
+
+            obs = sim.step(action)
+            total_exec += int(obs["executed"])
+            if turn_log:
+                turn_log.write(json.dumps({
+                    "turn": ti, "state": before, "action": action, "raw_output": raw, "stats": stats,
+                    "next_state": obs["state"], "executed": obs["executed"], "outcome": obs["outcome"],
+                    "done": obs["done"], "success": obs["success"],
+                }) + "\n")
+            if obs["done"]:
+                done = True
+                success = bool(obs["success"])
+                end_reason = "success" if success else str(obs.get("outcome") or "done")
+                break
+
+    return {
+        **ep,
+        "instruction": instruction,
+        "success": success,
+        "done": done,
+        "end_reason": end_reason,
+        "num_turns": len(turn_latencies),
+        "parse_ok_turns": parse_ok_count,
+        "executed_steps": total_exec,
+        "mean_latency_ms": round(float(np.mean(turn_latencies)), 2) if turn_latencies else 0.0,
+        "p50_latency_ms": round(float(np.median(turn_latencies)), 2) if turn_latencies else 0.0,
+        "turn_latencies_ms": [round(x, 2) for x in turn_latencies],
+    }
+
+
+def _record_episode(args, sim, inproc_engine, compaction, ep):
+    directory = (Path(args.artifact_dir).resolve() / ep["suite"] /
+                 f"task_{ep['task_id']:02d}" / f"trial_{ep['trial_id']:03d}")
+    settings = {
+        "model": args.served_name if args.backend == "http" else args.model,
+        **{key: getattr(args, key) for key in (
+            "backend", "mode", "temperature", "max_turns", "camera_size",
+            "prefill_json_header", "compact_window", "compact_stride", "libero_repo",
+        )},
+        "max_native_steps": MAX_STEP_N_BY_SUITE.get(ep["suite"], 300),
+        "video_cameras_left_to_right": list(EpisodeRecorder.CAMERAS),
+        "video_view_size": EpisodeRecorder.VIEW_SIZE,
+    }
+    if directory.exists():
+        if not args.resume:
+            raise FileExistsError(f"Episode already exists: {directory}")
+        record = json.loads((directory / "episode.json").read_text())
+        if record["settings"] != settings or not all(
+            (directory / name).stat().st_size for name in ("rollout.mp4", "steps.jsonl", "turns.jsonl")
+        ):
+            raise RuntimeError(f"Cannot resume incomplete or incompatible episode: {directory}")
+        return record
+
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory.parent, prefix=f".{directory.name}-") as tmp:
+        stage = Path(tmp)
+        rec = _evaluate_episode(args, sim, inproc_engine, compaction, ep, stage)
+        sim.finish_recording()
+        rec["settings"] = settings
+        (stage / "episode.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        stage.rename(directory)
+    return rec
+
+
 def evaluate_libero(args: argparse.Namespace) -> dict[str, Any]:
-    from spar.inference.edge_engine import OpenAIVLLMActionClient, format_robot_system_prompt
     from spar.inference.suffix_spec import AnchoredCompactionConfig
 
     shm_dir = Path(args.shm_dir)
@@ -660,79 +884,15 @@ def evaluate_libero(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         for ep_idx, ep in enumerate(episodes):
-            obs = sim.open_episode(ep["suite"], ep["task_id"], ep["trial_id"])
-            ep_tag = f"{ep['suite']}_t{ep['task_id']}_tr{ep['trial_id']}_{ep_idx}"
-
-            if args.backend == "http":
-                client = OpenAIVLLMActionClient(
-                    base_url=args.base_url,
-                    model_name=args.served_name,
-                    environment_prompt=LIBERO_ENV_PROMPT,
-                    instruction=obs["instruction"],
-                    schema=LiberoMotionController.SCHEMA,
-                    temperature=args.temperature,
-                    max_tokens=160 if args.mode == "fast" else 512,
-                    enable_thinking=(args.mode == "think"),
-                    prefill_json_header=(args.mode == "fast" and args.prefill_json_header),
-                    uuid_image_cache=args.uuid_image_cache,
-                    compaction=compaction,
-                    episode_id=ep_tag,
-                )
+            if args.artifact_dir:
+                rec = _record_episode(args, sim, inproc_engine, compaction, ep)
             else:
-                assert inproc_engine is not None
-                sys_prompt = format_robot_system_prompt(LIBERO_ENV_PROMPT, obs["instruction"])
-                inproc_engine.reset_episode(sys_prompt, schema=LiberoMotionController.SCHEMA, episode_id=ep_tag)
-
-            turn_latencies: list[float] = []
-            parse_ok_count = 0
-            total_exec = 0
-            success = False
-            done = False
-            end_reason = "max_turns"
-
-            for ti in range(args.max_turns):
-                try:
-                    if args.backend == "http":
-                        action, _raw, stats = client.step(obs["state"], obs["frames"])
-                        turn_latencies.append(float(stats["latency_ms"]))
-                    else:
-                        assert inproc_engine is not None
-                        action, wall_ms = inproc_engine.infer_action(
-                            obs["state"], obs["frames"], temperature=args.temperature
-                        )
-                        turn_latencies.append(float(wall_ms))
-                    parse_ok_count += 1
-                except Exception as exc:
-                    end_reason = f"parse_or_infer_error:{type(exc).__name__}"
-                    print(f"[LIBERO] {ep_tag} turn {ti}: {exc}", flush=True)
-                    break
-
-                obs = sim.step(action)
-                total_exec += int(obs["executed"])
-                if obs["done"]:
-                    done = True
-                    success = bool(obs["success"])
-                    end_reason = "success" if success else str(obs.get("outcome") or "done")
-                    break
-
-            rec = {
-                **ep,
-                "instruction": obs.get("instruction", ""),
-                "success": success,
-                "done": done,
-                "end_reason": end_reason,
-                "num_turns": len(turn_latencies),
-                "parse_ok_turns": parse_ok_count,
-                "executed_steps": total_exec,
-                "mean_latency_ms": round(float(np.mean(turn_latencies)), 2) if turn_latencies else 0.0,
-                "p50_latency_ms": round(float(np.median(turn_latencies)), 2) if turn_latencies else 0.0,
-                "turn_latencies_ms": [round(x, 2) for x in turn_latencies],
-            }
+                rec = _evaluate_episode(args, sim, inproc_engine, compaction, ep, None)
             results.append(rec)
             print(
                 f"[LIBERO] {ep_idx + 1}/{len(episodes)} {ep['suite']}/t{ep['task_id']}/tr{ep['trial_id']} "
-                f"success={success} turns={rec['num_turns']} exec_steps={total_exec} "
-                f"p50={rec['p50_latency_ms']:.1f}ms reason={end_reason}",
+                f"success={rec['success']} turns={rec['num_turns']} exec_steps={rec['executed_steps']} "
+                f"p50={rec['p50_latency_ms']:.1f}ms reason={rec['end_reason']}",
                 flush=True,
             )
     finally:
@@ -815,6 +975,8 @@ def main() -> None:
     p.add_argument("--mesa-dir", default="", help="Optional Mesa llvmpipe prefix for headless CPU rendering.")
     p.add_argument("--shm-dir", default="/dev/shm/spar_libero_frames")
     p.add_argument("--out", default="", help="Optional JSON summary output path.")
+    p.add_argument("--artifact-dir", default="", help="Record a video, native steps and policy turns for every episode.")
+    p.add_argument("--resume", action="store_true", help="Reuse completed episodes from --artifact-dir.")
     args = p.parse_args()
 
     if args.worker_mode == "sim":

@@ -43,3 +43,4 @@ include = ["spar*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
