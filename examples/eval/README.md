@@ -46,3 +46,15 @@ MODEL_ENDPOINT=http://127.0.0.1:8000/v1 SERVED_NAME=spar-9b \
 | `SIM_PYTHON` | *(current python)* | Optional isolated Python binary with LIBERO / MuJoCo installed |
 | `MESA_DIR` | *(empty)* | Optional Mesa `llvmpipe` prefix for headless CPU rendering |
 | `OUT_JSON` | `./eval_outputs/*.json` | Output JSON summary path |
+
+## Resumable LIBERO-2000 run on the H800 host
+
+From the repository root, use these commands to manage the local CoSFT fast, CoSFT think, and RL-LIBERO-Fast evaluations.
+
+```bash
+python scripts/libero_full.py resume
+python scripts/libero_full.py status
+python scripts/libero_full.py stop
+```
+
+The run uses `outputs/libero_full_dualview/` across restarts. Each completed episode contains `episode.json`, `turns.jsonl`, `steps.jsonl`, and the side-by-side `rollout.mp4` (agentview left, wrist right). Stopping releases the model servers and workers. On resume, committed episodes are reused and interrupted episodes restart at their original initial states.

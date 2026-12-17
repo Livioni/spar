@@ -68,9 +68,10 @@ def session_members(owner):
         try:
             # Fields after the parenthesized comm start with state, ppid, pgrp, session.
             fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-            if int(fields[3]) == owner["pid"] and fields[0] != "Z":
-                if tag in (entry / "environ").read_bytes().split(b"\0"):
-                    members.append(int(entry.name))
+            if int(fields[3]) != owner["pid"] or fields[0] == "Z":
+                continue
+            if tag in (entry / "environ").read_bytes().split(b"\0"):
+                members.append(int(entry.name))
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
     return members
@@ -227,7 +228,7 @@ def supervise():
     for attempt in range(2):
         try:
             evaluate()
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
             traceback.print_exc()
             if attempt:
                 write_json(PROGRESS, progress("failed", str(exc)))
@@ -262,10 +263,13 @@ def control(action):
             write_json(PROGRESS, report)
             print(f"{report['state']}: {report['completed']}/{report['target']} committed episodes")
             return
-        if running or prev["state"] == "complete":
-            print("Already running" if running else "Evaluation complete")
+        if running:
+            print("Already running")
             return
         terminate(owner)
+        if prev["state"] == "complete":
+            print("Evaluation complete")
+            return
         token = uuid.uuid4().hex
         write_json(PROGRESS, progress("starting"))
         with (RUN / "supervisor.log").open("a") as log:
