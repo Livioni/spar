@@ -14,6 +14,7 @@ import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.client import HTTPException as HTTPTransportError
+from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -28,10 +29,11 @@ from spar.inference import AnchoredCompactionConfig, OpenAIVLLMActionClient
 from spar.protocol import DEFAULT_COORDINATE_CONVENTION
 from spar.rl_engine.envs.libero.controller import MotionController
 
-MODEL_NAME = "SPAR-9B-RL-LIBERO-Fast"
+MODEL_NAME = os.environ.get("SPAR_MODEL_NAME", "SPAR-9B-RL-LIBERO-Fast")
+MODEL_DIR = os.environ.get("MODEL_DIR")
 BACKEND_URL = f"http://127.0.0.1:{int(os.environ.get('VLLM_PORT', '18236'))}/v1"
 LOG = logging.getLogger("uvicorn.error")
-RECOVERY = "When the GPU is free, stop the Franka API and run bash deploy/serve_franka.sh again."
+RECOVERY = "When the GPU is free, restart the Franka API with its original launcher."
 
 CameraRole = Literal["agentview", "wrist"]
 Description = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
@@ -180,8 +182,13 @@ def decode_jpeg(encoded: str, role: str) -> Image.Image:
 def check_model() -> None:
     with urllib.request.urlopen(f"{BACKEND_URL}/models", timeout=3) as response:
         models = json.load(response)["data"]
-    if not any(model["id"] == MODEL_NAME for model in models):
+    model = next((entry for entry in models if entry["id"] == MODEL_NAME), None)
+    if model is None:
         raise ValueError(f"Model {MODEL_NAME} missing from {BACKEND_URL}/models")
+    if MODEL_DIR:
+        root = model.get("root")
+        if not root or Path(root).resolve() != Path(MODEL_DIR).resolve():
+            raise ValueError(f"{MODEL_NAME} reports checkpoint {root!r}, expected {MODEL_DIR!r}")
 
 
 def unavailable(error: Exception) -> HTTPException:

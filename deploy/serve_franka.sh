@@ -3,18 +3,21 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-# Prefer the selected environment, with a fallback for this H800 notebook.
+# The H800 notebook's system vLLM predates Qwen3.5 support.
+active_env="${VIRTUAL_ENV:-${CONDA_PREFIX:-}}"
 if [[ -n "${SPAR_ENV_BIN:-}" ]]; then
     export PATH="$SPAR_ENV_BIN:$PATH"
-elif ! command -v vllm >/dev/null && [[ -x /home/tione/notebook/Miniconda/envs/spar/bin/vllm ]]; then
+elif [[ -n "$active_env" && -x "$active_env/bin/vllm" ]]; then
+    export PATH="$active_env/bin:$PATH"
+elif [[ -x /home/tione/notebook/Miniconda/envs/spar/bin/vllm ]]; then
     export PATH="/home/tione/notebook/Miniconda/envs/spar/bin:$PATH"
 fi
 
 export VLLM_PORT="${VLLM_PORT:-18236}"
 FRANKA_PORT="${FRANKA_PORT:-18300}"
 BACKEND_MODE="${BACKEND_MODE:-auto}"
-MODEL_NAME="SPAR-9B-RL-LIBERO-Fast"
-MODEL_DIR="${MODEL_DIR:-$PWD/checkpoints/$MODEL_NAME}"
+export SPAR_MODEL_NAME="${SPAR_MODEL_NAME:-SPAR-9B-RL-LIBERO-Fast}"
+checkpoint="${MODEL_DIR:-$PWD/checkpoints/$SPAR_MODEL_NAME}"
 
 case "$BACKEND_MODE" in
     auto|reuse|start) ;;
@@ -45,14 +48,14 @@ if port_in_use "$VLLM_PORT"; then
         exit 1
     fi
     python -c 'from deploy.franka_server import check_model; check_model()'
-    echo "Reusing $MODEL_NAME on port $VLLM_PORT. The backend is owned by its original launcher."
+    echo "Reusing $SPAR_MODEL_NAME on port $VLLM_PORT. The backend is owned by its original launcher."
     exec "${api[@]}"
 fi
 if [[ "$BACKEND_MODE" == reuse ]]; then
-    echo "No backend on port $VLLM_PORT. When the GPU is free, run bash deploy/serve_franka.sh" >&2
+    echo "No backend on port $VLLM_PORT. When the GPU is free, rerun with BACKEND_MODE=start." >&2
     exit 1
 fi
-[[ -r "$MODEL_DIR/model.safetensors" ]] || { echo "Missing weights in $MODEL_DIR" >&2; exit 1; }
+[[ -r "$checkpoint/model.safetensors" ]] || { echo "Missing weights in $checkpoint" >&2; exit 1; }
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" HF_HUB_OFFLINE=1
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" TOKENIZERS_PARALLELISM=false
@@ -71,7 +74,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-vllm serve "$MODEL_DIR" --served-model-name "$MODEL_NAME" --host 127.0.0.1 --port "$VLLM_PORT" \
+vllm serve "$checkpoint" --served-model-name "$SPAR_MODEL_NAME" --host 127.0.0.1 --port "$VLLM_PORT" \
     --dtype bfloat16 --max-model-len 32768 --max-num-seqs 24 --max-num-batched-tokens 4096 \
     --gpu-memory-utilization 0.85 --enable-prefix-caching --mamba-cache-mode align \
     --mm-processor-cache-gb 8 --limit-mm-per-prompt '{"image":{"count":70,"width":512,"height":512},"video":0}' \

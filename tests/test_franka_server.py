@@ -74,6 +74,7 @@ def test_single_arm_history_camera_order_and_retries(api, monkeypatch):
     assert first.json()["target"]["gripper"] == "hold"
     assert first.json()["target"]["O_T_EE"] == pytest.approx([*POSE[:12], 0.43934, *POSE[13:]])
     prompt = requests[0]
+    assert prompt["model"] == MODEL_NAME
     assert prompt["chat_template_kwargs"] == {"enable_thinking": False}
     assert prompt["continue_final_message"] and not prompt["add_generation_prompt"]
     assert prompt["messages"][-1]["content"].endswith('{"arm": {"x":')
@@ -173,8 +174,14 @@ def test_concurrent_duplicate_calls_model_once(api, monkeypatch):
         assert second.result().json() == original.json()
 
 
-@pytest.mark.parametrize(("name", "status"), [("another-model", 503), (MODEL_NAME, 200)])
-def test_readiness_verifies_served_name(api, monkeypatch, name, status):
+@pytest.mark.parametrize(("name", "root", "status"), [
+    ("another-model", MODEL_NAME, 503),
+    (MODEL_NAME, "other-checkpoint", 503),
+    (MODEL_NAME, MODEL_NAME, 200),
+])
+def test_readiness_verifies_backend(api, monkeypatch, tmp_path, name, root, status):
     assert api.get("/healthz").status_code == 200
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: json_stream({"data": [{"id": name}]}))
+    monkeypatch.setattr("deploy.franka_server.MODEL_DIR", str(tmp_path / MODEL_NAME))
+    descriptor = {"id": name, "root": str(tmp_path / root)}
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: json_stream({"data": [descriptor]}))
     assert api.get("/readyz").status_code == status
